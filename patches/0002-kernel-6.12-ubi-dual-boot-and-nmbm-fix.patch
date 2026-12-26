@@ -1,0 +1,130 @@
+From: TR3600 Fix Project <tr3600@local>
+Subject: [PATCH 2/3] mediatek: add TR3600 dual-boot UBI rootdev kernel patch and NMBM spare-size fix
+
+1. Adds target/linux/mediatek/patches-6.12/999-ubi-add-configurable-rootdev.patch
+   from Cudy Develop_files_for_TR3600 so Linux 6.12 honors U-Boot's
+   ubi.rootfs_volume=rootfs|rootfs2 and exposes /sys/module/boot_param/parameters/*.
+2. Allows mtk_bmt_nmbm to attach when flash OOB spare size is larger than the
+   recorded NMBM signature spare size (prevents boot failures across NAND batches).
+
+---
+ .../drivers/mtd/nand/mtk_bmt_nmbm.c           |  6 +-
+ .../999-ubi-add-configurable-rootdev.patch    | 90 +++++++++++++++++++
+ 2 files changed, 95 insertions(+), 1 deletion(-)
+ create mode 100644 target/linux/mediatek/patches-6.12/999-ubi-add-configurable-rootdev.patch
+
+diff --git a/target/linux/generic/files/drivers/mtd/nand/mtk_bmt_nmbm.c b/target/linux/generic/files/drivers/mtd/nand/mtk_bmt_nmbm.c
+--- a/target/linux/generic/files/drivers/mtd/nand/mtk_bmt_nmbm.c
++++ b/target/linux/generic/files/drivers/mtd/nand/mtk_bmt_nmbm.c
+@@ -2200,11 +2200,15 @@ static int nmbm_attach(struct nmbm_instance *ni)
+ 	if (ni->signature.nand_size != bmtd.total_blks << bmtd.blk_shift ||
+ 	    ni->signature.block_size != bmtd.blk_size ||
+ 	    ni->signature.page_size != bmtd.pg_size ||
+-	    ni->signature.spare_size != bmtd.mtd->oobsize) {
++	    ni->signature.spare_size > bmtd.mtd->oobsize) {
+ 		nlog_err(ni, "NMBM configuration mismatch\n");
+ 		return -EINVAL;
+ 	}
+ 
++	if (ni->signature.spare_size < bmtd.mtd->oobsize)
++		nlog_warn(ni, "NMBM spare size (%u) is less than mtd oob size (%u)\n",
++			  ni->signature.spare_size, bmtd.mtd->oobsize);
++
+ 	success = nmbm_load_existing(ni);
+ 	if (!success)
+ 		return -ENODEV;
+diff --git a/target/linux/mediatek/patches-6.12/999-ubi-add-configurable-rootdev.patch b/target/linux/mediatek/patches-6.12/999-ubi-add-configurable-rootdev.patch
+new file mode 100644
+--- /dev/null
++++ b/target/linux/mediatek/patches-6.12/999-ubi-add-configurable-rootdev.patch
+@@ -0,0 +1,90 @@
++--- a/drivers/mtd/ubi/block.c
+++++ b/drivers/mtd/ubi/block.c
++@@ -93,6 +93,12 @@ static DEFINE_IDR(ubiblock_minor_idr);
++ static DEFINE_MUTEX(devices_mutex);
++ static int ubiblock_major;
++ 
+++static char rootfs_volume[256] = "rootfs";
+++module_param_string(rootfs_volume, rootfs_volume, sizeof(rootfs_volume), 0444);
+++
+++static bool no_default_rootdev;
+++module_param(no_default_rootdev, bool, 0444);
+++
++ static int __init ubiblock_set_param(const char *val,
++ 				     const struct kernel_param *kp)
++ {
++@@ -433,8 +439,9 @@ int ubiblock_create(struct ubi_volume_in
++ 		 dev->ubi_num, dev->vol_id, vi->name);
++ 	mutex_unlock(&devices_mutex);
++ 
++-	if (!strcmp(vi->name, "rootfs") &&
+++	if (!strcmp(vi->name, rootfs_volume) &&
++ 	    IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV) &&
+++		!no_default_rootdev &&
++ 	    ROOT_DEV == 0) {
++ 		pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
++ 			  dev->ubi_num, dev->vol_id, vi->name);
++@@ -602,7 +609,7 @@ static void ubiblock_create_auto_rootfs(
++ 	int ret, is_ubifs;
++ 	struct ubi_volume_desc *desc;
++ 
++-	if (strcmp(vi->name, "rootfs") &&
+++	if (strcmp(vi->name, rootfs_volume) &&
++ 	    strcmp(vi->name, "fit"))
++ 		return;
++ 
++--- a/kernel/Makefile
+++++ b/kernel/Makefile
++@@ -11,6 +11,8 @@ obj-y     = fork.o exec_domain.o panic.o
++ 	    kthread.o sys_ni.o nsproxy.o \
++ 	    notifier.o ksysfs.o cred.o reboot.o \
++ 	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
+++		
+++obj-y += boot_param.o
++ 
++ obj-$(CONFIG_USERMODE_DRIVER) += usermode_driver.o
++ obj-$(CONFIG_MULTIUSER) += groups.o
++ 
++--- /dev/null
+++++ b/kernel/boot_param.c
++@@ -0,0 +1,40 @@
+++#include <linux/kernel.h>
+++#include <linux/moduleparam.h>
+++
+++#define BOOT_PARAM_STR_MAX_LEN			256
+++
+++bool dual_boot;
+++module_param(dual_boot, bool, 0444);
+++
+++static bool reset_boot_count;
+++module_param(reset_boot_count, bool, 0444);
+++
+++static bool no_split_rootfs_data;
+++module_param(no_split_rootfs_data, bool, 0444);
+++
+++static bool reserve_rootfs_data;
+++module_param(reserve_rootfs_data, bool, 0444);
+++
+++static uint boot_image_slot;
+++module_param(boot_image_slot, uint, 0444);
+++
+++static uint upgrade_image_slot;
+++module_param(upgrade_image_slot, uint, 0444);
+++
+++static char rootfs_data_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(rootfs_data_part, rootfs_data_part, BOOT_PARAM_STR_MAX_LEN, 0644);
+++
+++static char boot_kernel_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(boot_kernel_part, boot_kernel_part, BOOT_PARAM_STR_MAX_LEN, 0444);
+++
+++static char boot_rootfs_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(boot_rootfs_part, boot_rootfs_part, BOOT_PARAM_STR_MAX_LEN, 0444);
+++
+++static char upgrade_kernel_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(upgrade_kernel_part, upgrade_kernel_part, BOOT_PARAM_STR_MAX_LEN, 0444);
+++
+++static char upgrade_rootfs_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(upgrade_rootfs_part, upgrade_rootfs_part, BOOT_PARAM_STR_MAX_LEN, 0444);
+++
+++static char env_part[BOOT_PARAM_STR_MAX_LEN];
+++module_param_string(env_part, env_part, BOOT_PARAM_STR_MAX_LEN, 0444);

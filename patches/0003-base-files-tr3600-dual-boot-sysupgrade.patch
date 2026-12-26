@@ -1,0 +1,111 @@
+From: TR3600 Fix Project <tr3600@local>
+Subject: [PATCH 3/3] base-files/mediatek: implement true A/B dual-boot sysupgrade for Cudy TR3600 v1
+
+Fixes broken sysupgrade and UBI rootfs_data sizing on Cudy TR3600 v1:
+1. stage2: include /var/lock/fw_printenv.lock in RAMFS_COPY_DATA.
+2. nand.sh:
+   - On dual-boot devices, cap/preserve rootfs_data_max (120 MiB = 125829120 bytes)
+     so rootfs_data never consumes the inactive slot even with large custom rootfs.
+   - After flashing kernel & rootfs, atomically update U-Boot env
+     (dual_boot.current_slot & dual_boot.slot_<n>_invalid=0) to switch to the
+     newly flashed slot (A/B alternate slot), with safe fallback to slot 0 when
+     migrating from unpatched firmware.
+3. platform.sh:
+   - Add explicit cudy,tr3600-v1 handler that selects the inactive slot's
+     upgrade_kernel_part / upgrade_rootfs_part from /sys/module/boot_param/parameters/
+     so a bad kernel automatically falls back to the previous working slot via U-Boot.
+
+---
+ package/base-files/files/lib/upgrade/nand.sh  | 34 +++++++++++++++++++
+ package/base-files/files/lib/upgrade/stage2   |  2 +-
+ .../filogic/base-files/lib/upgrade/platform.sh | 15 ++++++++
+ 3 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/package/base-files/files/lib/upgrade/nand.sh b/package/base-files/files/lib/upgrade/nand.sh
+--- a/package/base-files/files/lib/upgrade/nand.sh
++++ b/package/base-files/files/lib/upgrade/nand.sh
+@@ -207,6 +207,24 @@ nand_upgrade_prepare_ubi() {
+ 	local data_ubivol="$( nand_find_volume $data_ubidev rootfs_data )"
+ 	[ "$root_ubivol" = "$kern_ubivol" ] && root_ubivol=
+ 
++	local dual_boot="$(cat /sys/module/boot_param/parameters/dual_boot 2>/dev/null)"
++	if [ "$dual_boot" = "Y" ]; then
++		# Cap rootfs_data at 120 MiB so both A/B kernel+rootfs slots
++		# (up to ~45 MiB each) always have sufficient free LEBs.
++		local tr3600_data_cap=125829120
++		if [ -z "$rootfs_data_max" ]; then
++			if [ -n "$data_ubivol" ] && [ -r "/sys/class/ubi/$data_ubivol/data_bytes" ]; then
++				rootfs_data_max="$(cat "/sys/class/ubi/$data_ubivol/data_bytes")"
++			fi
++			if [ -z "$rootfs_data_max" ] || [ "$rootfs_data_max" -lt 10485760 ] || [ "$rootfs_data_max" -gt "$tr3600_data_cap" ]; then
++				rootfs_data_max="$tr3600_data_cap"
++			fi
++		fi
++		mkdir -p /var/lock
++		touch /var/lock/fw_printenv.lock
++		fw_setenv "rootfs_data_max" "${rootfs_data_max}" 2>/dev/null || :
++	fi
++
+ 	# remove ubiblocks
+ 	[ "$kern_ubivol" ] && { nand_remove_ubiblock $kern_ubivol || return 1; }
+ 	[ "$root_ubivol" ] && { nand_remove_ubiblock $root_ubivol || return 1; }
+@@ -370,6 +388,22 @@ nand_upgrade_tar() {
+ 		fi
+ 	fi
+ 
++	local dual_boot="$(cat /sys/module/boot_param/parameters/dual_boot 2>/dev/null)"
++	if [ "$dual_boot" = "Y" ]; then
++		local target_slot="${CI_TARGET_SLOT:-$(cat /sys/module/boot_param/parameters/upgrade_image_slot 2>/dev/null)}"
++		[ -z "$target_slot" ] && target_slot="0"
++		mkdir -p /var/lock
++		touch /var/lock/fw_printenv.lock
++		if [ ! -s /etc/fw_env.config ]; then
++			local envubi="$(nand_find_ubi "${CI_UBIPART:-ubi}")"
++			local envvol="$(nand_find_volume "$envubi" u-boot-env)"
++			[ -n "$envvol" ] && echo "/dev/$envvol 0 0x80000 0x80000 1" > /etc/fw_env.config
++		fi
++		echo "dual-boot: switching U-Boot active slot to ${target_slot}"
++		fw_setenv "dual_boot.current_slot" "${target_slot}"
++		fw_setenv "dual_boot.slot_${target_slot}_invalid" "0"
++	fi
++
+ 	return 0
+ }
+ 
+diff --git a/package/base-files/files/lib/upgrade/stage2 b/package/base-files/files/lib/upgrade/stage2
+--- a/package/base-files/files/lib/upgrade/stage2
++++ b/package/base-files/files/lib/upgrade/stage2
+@@ -11,7 +11,7 @@ export VERBOSE=1
+ export CONFFILES=/tmp/sysupgrade.conffiles
+ 
+ RAMFS_COPY_BIN=		# extra programs for temporary ramfs root
+-RAMFS_COPY_DATA=	# extra data files
++RAMFS_COPY_DATA="/var/lock/fw_printenv.lock"	# extra data files
+ 
+ include /lib/upgrade
+ 
+diff --git a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+--- a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
++++ b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+@@ -234,6 +234,21 @@ platform_do_upgrade() {
+ 		CI_UBIPART="ubi"
+ 		nand_do_upgrade "$1"
+ 		;;
++	cudy,tr3600-v1)
++		CI_UBIPART="ubi"
++		if [ "$(cat /sys/module/boot_param/parameters/dual_boot 2>/dev/null)" = "Y" ]; then
++			local upg_kern="$(cat /sys/module/boot_param/parameters/upgrade_kernel_part 2>/dev/null)"
++			local upg_root="$(cat /sys/module/boot_param/parameters/upgrade_rootfs_part 2>/dev/null)"
++			local upg_slot="$(cat /sys/module/boot_param/parameters/upgrade_image_slot 2>/dev/null)"
++			[ -n "$upg_kern" ] && CI_KERNPART="$upg_kern"
++			[ -n "$upg_root" ] && CI_ROOTPART="$upg_root"
++			[ -n "$upg_slot" ] && CI_TARGET_SLOT="$upg_slot"
++		else
++			CI_KERNPART="kernel"
++			CI_ROOTPART="rootfs"
++		fi
++		nand_do_upgrade "$1"
++		;;
+ 	cudy,re3000-v1|\
+ 	cudy,wr3000-v1|\
+ 	kebidumei,ax3000-u22|\

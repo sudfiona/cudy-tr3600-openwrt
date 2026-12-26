@@ -1,0 +1,51 @@
+#!/bin/sh
+# Cudy TR3600 v1 first-boot defaults & LuCI/UBI integrity guard
+
+# 1. Ensure /etc/fw_env.config always points to the actual u-boot-env UBI volume
+if [ -r /lib/upgrade/nand.sh ]; then
+	. /lib/upgrade/nand.sh
+	envubi="$(nand_find_ubi ubi 2>/dev/null)"
+	if [ -n "$envubi" ]; then
+		envvol="$(nand_find_volume "$envubi" u-boot-env 2>/dev/null)"
+		[ -n "$envvol" ] && echo "/dev/$envvol 0 0x80000 0x80000 1" > /etc/fw_env.config
+	fi
+fi
+
+# 2. Protect luci-compat & luci-lua-runtime from accidental auto-removal
+#    (prevents "module 'luci.cbi.datatypes' not found" after plugin updates)
+if [ -f /usr/lib/opkg/status ]; then
+	awk '
+		/^Package: (luci-compat|luci-lua-runtime|luci-base|luci-lib-ipkg|luci-lib-fs)$/ { protect=1 }
+		/^$/ { protect=0 }
+		protect && /^Auto-Installed: yes$/ { next }
+		{ print }
+	' /usr/lib/opkg/status > /tmp/opkg_status.new && mv /tmp/opkg_status.new /usr/lib/opkg/status
+fi
+
+if [ -f /etc/apk/world ]; then
+	for pkg in luci-compat luci-lua-runtime luci-base uboot-envtools; do
+		grep -qx "$pkg" /etc/apk/world 2>/dev/null || echo "$pkg" >> /etc/apk/world
+	done
+fi
+
+# 3. Safe defaults (only on initial boot)
+if [ "$(uci -q get system.@tr3600[0].initialized)" != "1" ]; then
+	uci -q batch <<-EOF
+		set system.@system[0].zonename='Asia/Shanghai'
+		set system.@system[0].timezone='CST-8'
+		set luci.main.lang='zh_cn'
+		# Keep HW flow offloading disabled by default so OpenClash / PassWall2
+		# transparent proxy (TPROXY/TUN) works without dropped/bypassed flows.
+		set firewall.@defaults[0].flow_offloading='0'
+		set firewall.@defaults[0].flow_offloading_hw='0'
+		set system.tr3600=tr3600
+		set system.tr3600.initialized='1'
+	EOF
+	uci -q commit
+fi
+
+# 4. Clear stale LuCI caches so newly installed Lua/ucode modules register cleanly
+rm -f /tmp/luci-indexcache.*
+rm -rf /tmp/luci-modulecache/
+
+exit 0

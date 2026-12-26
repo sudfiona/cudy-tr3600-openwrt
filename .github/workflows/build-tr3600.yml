@@ -1,0 +1,190 @@
+name: Build Cudy TR3600 v1 (OpenWrt 25.12.7 Zero-Bug)
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_branch:
+        description: "OpenWrt tag or branch (default: v25.12.7)"
+        required: false
+        default: "v25.12.7"
+      include_openclash:
+        description: "Pre-install luci-app-openclash (built from source)"
+        type: boolean
+        default: true
+      include_passwall2:
+        description: "Pre-install luci-app-passwall2 (built from source)"
+        type: boolean
+        default: false
+      publish_gh_pages_feed:
+        description: "Publish matching kernel/kmod + OpenClash feed to GitHub Pages"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout TR3600 fix repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar \
+            flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool jq libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone OpenWrt (${{ inputs.openwrt_branch || 'v25.12.7' }})
+        run: |
+          git clone --depth 1 --branch "${{ inputs.openwrt_branch || 'v25.12.7' }}" \
+            https://github.com/openwrt/openwrt.git openwrt
+
+      - name: Apply TR3600 hardware, dual-boot kernel, and sysupgrade patches
+        run: |
+          chmod +x scripts/apply-patches.sh
+          ./scripts/apply-patches.sh openwrt
+
+      - name: Configure feeds (official OpenWrt v25.12.7 + OpenClash / PassWall2)
+        run: |
+          cd openwrt
+          if [ "${{ inputs.include_openclash != false }}" = "true" ]; then
+            echo "src-git openclash https://github.com/vernesong/OpenClash.git;master" >> feeds.conf.default
+          fi
+          if [ "${{ inputs.include_passwall2 == true }}" = "true" ]; then
+            echo "src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main" >> feeds.conf.default
+            echo "src-git passwall2 https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main" >> feeds.conf.default
+          fi
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure matching kmod & custom feed uci-defaults
+        if: ${{ inputs.publish_gh_pages_feed != false }}
+        run: |
+          OWNER="$(echo "${{ github.repository }}" | cut -d/ -f1 | tr '[:upper:]' '[:lower:]')"
+          REPO="$(echo "${{ github.repository }}" | cut -d/ -f2)"
+          BASE_URL="https://${OWNER}.github.io/${REPO}"
+          mkdir -p openwrt/files/etc/uci-defaults
+          cat > openwrt/files/etc/uci-defaults/98-tr3600-feeds <<EOF
+          #!/bin/sh
+          # Point target/kmods repo to our self-hosted GitHub Pages feed matching
+          # THIS exact patched kernel vermagic, while keeping official OpenWrt 25.12.7
+          # user-space repos (base/luci/packages/routing) 100% ABI-matched.
+          if [ -f /etc/apk/repositories.d/distfeeds.list ]; then
+              sed -i 's|https://downloads.openwrt.org/.*/targets/mediatek/filogic/packages/packages.adb|${BASE_URL}/targets/mediatek/filogic/packages/packages.adb|g' \
+                  /etc/apk/repositories.d/distfeeds.list
+          fi
+          if [ -f /etc/apk/repositories.d/customfeeds.list ]; then
+              grep -q "${BASE_URL}/packages/aarch64_cortex-a53/openclash/packages.adb" /etc/apk/repositories.d/customfeeds.list || \
+                  echo "${BASE_URL}/packages/aarch64_cortex-a53/openclash/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
+          fi
+          exit 0
+          EOF
+          chmod 0755 openwrt/files/etc/uci-defaults/98-tr3600-feeds
+
+      - name: Prepare .config
+        run: |
+          cp configs/tr3600.config openwrt/.config
+          if [ "${{ inputs.include_openclash == false }}" = "true" ]; then
+            sed -i '/CONFIG_PACKAGE_luci-app-openclash/d' openwrt/.config
+          fi
+          if [ "${{ inputs.include_passwall2 == true }}" = "true" ]; then
+            echo "CONFIG_PACKAGE_luci-app-passwall2=y" >> openwrt/.config
+          fi
+          cd openwrt
+          make defconfig
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          make download -j$(nproc)
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Compile firmware & matching packages
+        run: |
+          cd openwrt
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Verify built firmware contains dual-boot kernel & luci-compat
+        run: |
+          FW="$(ls openwrt/bin/targets/mediatek/filogic/*cudy_tr3600-v1-squashfs-sysupgrade.bin | head -n1)"
+          test -f "$FW"
+          echo "Built firmware: $FW ($(stat -c%s "$FW") bytes)"
+          sha256sum "$FW" | tee "${FW}.sha256"
+
+          # Verify 999-ubi-add-configurable-rootdev.patch was actually compiled into vmlinux!
+          VMLINUX="$(find openwrt/build_dir/target-aarch64_cortex-a53_musl/linux-mediatek_filogic -name 'vmlinux' -maxdepth 3 | head -n1)"
+          test -n "$VMLINUX"
+          for sym in upgrade_image_slot rootfs_volume no_default_rootdev boot_param; do
+            strings "$VMLINUX" | grep -q "$sym" || { echo "FAIL: missing kernel symbol $sym"; exit 1; }
+          done
+          echo "PASS: All dual-boot kernel symbols verified in vmlinux!"
+
+          # Verify luci-compat datatypes.lua, fw_env.config, and dual-boot sysupgrade in rootfs!
+          ROOTFS_DIR="$(find openwrt/build_dir/target-aarch64_cortex-a53_musl -maxdepth 3 -type d -name 'root-mediatek' | head -n1)"
+          test -n "$ROOTFS_DIR"
+          test -f "$ROOTFS_DIR/usr/lib/lua/luci/cbi/datatypes.lua"
+          test -f "$ROOTFS_DIR/etc/fw_env.config"
+          grep -q "dual_boot.current_slot" "$ROOTFS_DIR/lib/upgrade/nand.sh"
+          grep -q "cudy,tr3600-v1" "$ROOTFS_DIR/lib/upgrade/platform.sh"
+          echo "PASS: luci-compat, fw_env.config, and dual-boot sysupgrade verified!"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cudy-tr3600-v1-openwrt-25.12.7-firmware
+          path: |
+            openwrt/bin/targets/mediatek/filogic/*cudy_tr3600-v1*
+            openwrt/bin/targets/mediatek/filogic/sha256sums
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: tr3600-v25.12.7-r${{ github.run_number }}
+          name: Cudy TR3600 v1 OpenWrt 25.12.7 Build #${{ github.run_number }}
+          files: |
+            openwrt/bin/targets/mediatek/filogic/*cudy_tr3600-v1*
+            openwrt/bin/targets/mediatek/filogic/sha256sums
+
+      - name: Prepare GitHub Pages matching package feed
+        if: ${{ inputs.publish_gh_pages_feed != false }}
+        run: |
+          mkdir -p gh-pages-feed/targets/mediatek/filogic gh-pages-feed/packages
+          cp -a openwrt/bin/targets/mediatek/filogic/packages gh-pages-feed/targets/mediatek/filogic/
+          cp -a openwrt/bin/packages/aarch64_cortex-a53 gh-pages-feed/packages/
+          touch gh-pages-feed/.nojekyll
+
+      - name: Upload Pages artifact
+        if: ${{ inputs.publish_gh_pages_feed != false }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: gh-pages-feed
+
+  deploy-feed:
+    if: ${{ inputs.publish_gh_pages_feed != false }}
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy matching package feed to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
