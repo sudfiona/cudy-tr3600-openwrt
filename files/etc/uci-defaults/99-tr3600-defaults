@@ -41,6 +41,7 @@ if [ "$(uci -q get system.@tr3600[0].initialized)" != "1" ]; then
 		set system.tr3600=tr3600
 		set system.tr3600.initialized='1'
 	EOF
+	[ -d /usr/share/ucode/luci/template/themes/vantage ] && uci -q set luci.main.mediaurlbase='/luci-static/vantage'
 	uci -q commit
 fi
 
